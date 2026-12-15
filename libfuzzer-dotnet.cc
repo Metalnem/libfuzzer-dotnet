@@ -196,6 +196,11 @@ extern "C" int LLVMFuzzerInitialize(int *argc, char ***argv)
             printf("short read: expected %d bytes, got %zd bytes\n", LEN_FLD_SIZE, result);
             exit(1);
         }
+
+        // Both processes are attached now, so the segment can be marked for
+        // removal. The kernel frees it after the last detach, even if libFuzzer
+        // exits without running atexit handlers (crash, timeout, SIGKILL).
+        remove_shm();
     }
 
     return 0;
