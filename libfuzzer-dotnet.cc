@@ -6,6 +6,7 @@
 #include "string.h"
 #include "unistd.h"
 #include <sys/shm.h>
+#include <sys/stat.h>
 
 #define _STR(x) #x
 #define STR(x) _STR(x)
@@ -33,6 +34,7 @@ static const char *target_arg;
 static int ctl_fd;
 static int st_fd;
 static int shm_id;
+static size_t data_size;
 static uint8_t *trace_bits;
 static pid_t child_pid;
 
@@ -87,6 +89,34 @@ static void parse_flags(int argc, char **argv)
     }
 }
 
+// Read the size of the largest input from the command line parameters: libFuzzer cuts the
+// inputs it makes and those of a corpus to -max_len, but runs a file whole when the file
+// is a parameter itself. Systems limit the shared memory of all processes together (4 MiB
+// on some versions of macOS), so a smaller segment lets more fuzzers run at once.
+static size_t read_data_size(int argc, char **argv)
+{
+    size_t max_len = 0;
+    size_t max_file = 0;
+
+    for (int i = 1; i < argc; ++i)
+    {
+        struct stat info;
+
+        if (const char *value = read_flag_value(argv[i], "-max_len"))
+        {
+            max_len = strtoul(value, NULL, 10);
+        }
+        else if (argv[i][0] != '-' && !stat(argv[i], &info) && S_ISREG(info.st_mode) && (size_t)info.st_size > max_file)
+        {
+            max_file = info.st_size;
+        }
+    }
+
+    size_t size = max_len > max_file ? max_len : max_file;
+
+    return max_len && size < DATA_SIZE ? size : DATA_SIZE;
+}
+
 // Start the .NET child process and initialize two pipes and one shared
 // memory segment for the communication between the parent and the child.
 extern "C" int LLVMFuzzerInitialize(int *argc, char ***argv)
@@ -106,7 +136,8 @@ extern "C" int LLVMFuzzerInitialize(int *argc, char ***argv)
         die_sys("pipe() failed");
     }
 
-    shm_id = shmget(IPC_PRIVATE, MAP_SIZE + DATA_SIZE, IPC_CREAT | IPC_EXCL | 0600);
+    data_size = read_data_size(*argc, *argv);
+    shm_id = shmget(IPC_PRIVATE, MAP_SIZE + data_size, IPC_CREAT | IPC_EXCL | 0600);
 
     if (shm_id < 0)
     {
@@ -207,9 +238,10 @@ extern "C" int LLVMFuzzerInitialize(int *argc, char ***argv)
 // the status of the executed operation.
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    if (size > DATA_SIZE)
+    if (size > data_size)
     {
-        die("Size of the input data must not exceed 1 MiB.");
+        printf("Size of the input data must not exceed %zu bytes.\n", data_size);
+        exit(1);
     }
 
     memset(trace_bits, 0, MAP_SIZE);
